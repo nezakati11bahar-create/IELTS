@@ -1,10 +1,99 @@
-import type { FirebaseOptions } from "firebase/app";
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function googleUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
 
-export const firebaseConfig: FirebaseOptions = {
-  apiKey: "AIzaSyCfjD3k8qjz5HXH-CYKJoj7ce4bzXT-6HA",
-  authDomain: "ielts-practice-notebook.firebaseapp.com",
-  projectId: "ielts-practice-notebook",
-  storageBucket: "ielts-practice-notebook.firebasestorage.app",
-  messagingSenderId: "825698658951",
-  appId: "1:825698658951:web:6afcf8949199c7c23a6622",
-};
+    function memberPath() {
+      return /databases/$(database)/documents/members/$(request.auth.token.email);
+    }
+
+    function member() {
+      return googleUser() && exists(memberPath()) && get(memberPath()).data.role in ['student', 'teacher'];
+    }
+
+    function text(value, maximum) {
+      return value is string && value.size() <= maximum;
+    }
+
+    function requiredText(value, maximum) {
+      return text(value, maximum) && value.size() > 0;
+    }
+
+    function validAssignment(data) {
+      return data.keys().hasOnly(['title', 'instructions', 'sources', 'kind'])
+        && requiredText(data.title, 160)
+        && text(data.instructions, 3000)
+        && data.sources is list && data.sources.size() <= 16
+        && data.kind in ['general', 'tfng'];
+    }
+
+    function matchingSource(assignment, source) {
+      return assignment.sources.size() == 0 || source in assignment.sources;
+    }
+
+    function validReading(data) {
+      return requiredText(data.location, 120)
+        && data.attempt in ['True', 'False', 'Not Given']
+        && data.correct in ['True', 'False', 'Not Given'];
+    }
+
+    function validAssignmentReference(data) {
+      let key = data.assignment_id;
+      let path = /databases/$(database)/documents/assignments/$(key);
+      return key == 'cambridge-15-16'
+        ? data.source in ['Cambridge IELTS 15', 'Cambridge IELTS 16'] && validReading(data)
+        : exists(path) && matchingSource(get(path).data, data.source)
+          && (get(path).data.kind == 'general' || validReading(data));
+    }
+
+    function validAnswer(data) {
+      return data.keys().hasOnly(['assignment_id', 'source', 'location', 'question', 'attempt', 'correct', 'evidence', 'mistake', 'author'])
+        && requiredText(data.assignment_id, 80)
+        && requiredText(data.source, 100)
+        && text(data.location, 120)
+        && requiredText(data.question, 120)
+        && requiredText(data.attempt, 1500)
+        && requiredText(data.correct, 1500)
+        && requiredText(data.evidence, 4000)
+        && text(data.mistake, 4000)
+        && (data.attempt == data.correct || data.mistake.size() > 0)
+        && data.author == request.auth.uid
+        && validAssignmentReference(data);
+    }
+
+    function validFeedback(data) {
+      return data.keys().hasOnly(['answer_id', 'body', 'author', 'author_name', 'createdAt'])
+        && requiredText(data.answer_id, 80)
+        && exists(/databases/$(database)/documents/answers/$(data.answer_id))
+        && requiredText(data.body, 2400)
+        && data.author == request.auth.uid
+        && data.author_name == (get(memberPath()).data.role == 'teacher' ? 'Teacher' : 'Student')
+        && data.createdAt == request.time;
+    }
+
+    match /members/{email} {
+      allow get: if googleUser() && request.auth.token.email == email;
+    }
+    match /assignments/{id} {
+      allow read: if member();
+      allow create: if member() && validAssignment(request.resource.data) && id != 'cambridge-15-16';
+    }
+    match /answers/{id} {
+      allow read: if member();
+      allow create: if member() && validAnswer(request.resource.data);
+      allow update: if member()
+        && resource.data.author == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempt', 'correct', 'evidence', 'mistake'])
+        && validAnswer(request.resource.data);
+    }
+    match /feedback/{id} {
+      allow read: if member();
+      allow create: if member() && validFeedback(request.resource.data);
+    }
+  }
+}
